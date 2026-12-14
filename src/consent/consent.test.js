@@ -89,7 +89,7 @@ test('EU visitor: events wait, Accept loads trackers once and sends them', async
   let loads = 0;
   const sent = [];
   await c.startConsent({ load: () => loads++, lookup: async () => true });
-  assert.deepEqual(c.getConsentSnapshot(), { state: 'pending', needsBanner: true, consentRegion: true });
+  assert.deepEqual(c.getConsentSnapshot(), { state: 'pending', needsBanner: true, consentRegion: true, needsNotice: false });
   c.whenAnalyticsAllowed(() => sent.push('quiz_start'));
   assert.equal(loads, 0);
   assert.deepEqual(sent, []);
@@ -124,7 +124,7 @@ test('outside the EU: trackers load straight away, no banner, region remembered'
   let loads = 0;
   await c.startConsent({ load: () => loads++, lookup: async () => false });
   assert.equal(loads, 1);
-  assert.deepEqual(c.getConsentSnapshot(), { state: 'granted', needsBanner: false, consentRegion: false });
+  assert.deepEqual(c.getConsentSnapshot(), { state: 'granted', needsBanner: false, consentRegion: false, needsNotice: true });
   assert.equal(store[c.REGION_KEY], 'none');
 });
 
@@ -170,4 +170,49 @@ test('withdrawing a yes clears our UTM / popup / dashboard storage', async () =>
   c.clearTrackingStorage(win);
   assert.deepEqual(win.localStorage.data, { nomadsRpvResults: 'keep' });
   assert.deepEqual(win.sessionStorage.data, { other: 'keep' });
+});
+
+// ---- Dec 14: simple "OK" notice for everyone outside the consent countries ----
+test('outside the EU: notice shows once, OK hides it for good, trackers already on', async () => {
+  const c = await import('./consent.js');
+  c._resetConsentForTests();
+  fakeBrowser();
+  let loads = 0;
+  await c.startConsent({ load: () => loads++, lookup: async () => ({ ask: false, fromIp: true }) });
+  assert.equal(loads, 1, 'trackers load without waiting for OK');
+  assert.deepEqual(c.getConsentSnapshot(), { state: 'granted', needsBanner: false, consentRegion: false, needsNotice: true });
+  c.acknowledgeNotice();
+  assert.equal(c.getConsentSnapshot().needsNotice, false);
+  assert.match(globalThis.document.cookie, /^nomads_cookie_notice=ok; /);
+  assert.match(globalThis.document.cookie, /domain=\.nomadsmarketing\.co/);
+  // next page: already OK'd → no notice
+  c._resetConsentForTests();
+  fakeBrowser('nomads_cookie_notice=ok');
+  await c.startConsent({ load: () => {}, lookup: async () => ({ ask: false, fromIp: true }) });
+  assert.equal(c.getConsentSnapshot().needsNotice, false);
+});
+
+test('EU visitors never get the OK notice, and OK never counts as an EU choice', async () => {
+  const c = await import('./consent.js');
+  c._resetConsentForTests();
+  fakeBrowser('nomads_cookie_notice=ok'); // e.g. pressed OK at home, now in Paris
+  let loads = 0;
+  await c.startConsent({ load: () => loads++, lookup: async () => ({ ask: true, fromIp: true }) });
+  assert.equal(loads, 0, 'nothing loads before Accept');
+  assert.deepEqual(c.getConsentSnapshot(), { state: 'pending', needsBanner: true, consentRegion: true, needsNotice: false });
+  assert.equal(c.readChoice('nomads_cookie_notice=ok'), null);
+  assert.equal(c.readNotice('nomads_consent=granted'), false);
+  assert.equal(c.readNotice('a=1; nomads_cookie_notice=ok'), true);
+});
+
+test('withdrawing also clears RB2B keys, keeps the quiz own storage', async () => {
+  const c = await import('./consent.js');
+  const mk = (o) => new Proxy({ ...o }, { get: (t, k) => (k === 'removeItem' ? (key) => { delete t[key]; } : t[k]) });
+  const win = {
+    localStorage: mk({ _reb2buid: '1', reb2b_geo: '1', nomadsRpvResults: 'keep', nomads_cookie_notice: 'keep' }),
+    sessionStorage: mk({ _reb2bsessionID: '1', nomads_consent_region: 'keep' }),
+  };
+  c.clearTrackingStorage(win);
+  assert.deepEqual({ ...win.localStorage }, { nomadsRpvResults: 'keep', nomads_cookie_notice: 'keep' });
+  assert.deepEqual({ ...win.sessionStorage }, { nomads_consent_region: 'keep' });
 });

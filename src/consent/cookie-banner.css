@@ -127,6 +127,13 @@
   color: #f4ede6;
 }
 
+/* simple notice (non-EU): shorter card, one OK button */
+.ckb--notice .ckb__inner {
+  max-width: 880px;
+  padding-top: 18px;
+  padding-bottom: 18px;
+}
+
 /* tablet: text above, buttons below */
 @media (max-width: 860px) {
   .ckb__inner {
