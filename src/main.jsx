@@ -4,6 +4,7 @@ import App from './App.jsx';
 import { initClarity, clarityConsent } from './analytics/clarity.js';
 import { initGA } from './analytics/ga.js';
 import { initLinkedIn } from './analytics/linkedin.js';
+import { initRB2B } from './analytics/rb2b.js';
 import { persistUtm } from './analytics/utmSource.js';
 import { startConsent, getConsentSnapshot } from './consent/consent.js';
 import CookieBanner from './consent/CookieBanner.jsx';
@@ -12,16 +13,25 @@ import './styles/button.css';
 
 // Trackers load through the cookie banner: straight away for visitors outside
 // the EU/EEA/UK/Switzerland (as before), only after "Accept" inside it.
+// Each tracker starts on its own, so one failing never stops the others.
+const run = (fn) => {
+  try {
+    fn();
+  } catch {
+    /* a tracker failed to start: the page and the other trackers carry on */
+  }
+};
 startConsent({
   load() {
-    initClarity(); // Microsoft Clarity — heatmaps + recordings
-    if (getConsentSnapshot().consentRegion) clarityConsent(true);
-    initGA(); // GA4 — behavioural events
-    initLinkedIn(); // LinkedIn Insight Tag
-    persistUtm(); // keep this visit's UTM source for the dashboard + Kit
+    run(initClarity); // Microsoft Clarity — heatmaps + recordings
+    if (getConsentSnapshot().consentRegion) run(() => clarityConsent(true));
+    run(initGA); // GA4 — behavioural events
+    run(initLinkedIn); // LinkedIn Insight Tag
+    run(initRB2B); // RB2B visitor identification
+    run(persistUtm); // keep this visit's UTM source for the dashboard + Kit
   },
   revoke() {
-    clarityConsent(false);
+    run(() => clarityConsent(false));
   },
 });
 

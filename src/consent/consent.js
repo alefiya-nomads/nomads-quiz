@@ -12,8 +12,13 @@
  *   Google Analytics 4 · Microsoft Clarity · LinkedIn Insight Tag ·
  *   the RPV dashboard copy of events (Supabase) · UTM / popup attribution
  *   kept in localStorage.
+ * Also gated: the RB2B visitor-identification script (Dec 14).
  * Not gated: the quiz's own progress/resume storage and the
  * "email given" cookie (they make the quiz work, they don't track).
+ *
+ * Everyone else gets the trackers straight away (as before) plus a simple
+ * notice with one "OK" button (user, Dec 14); "OK" is remembered in
+ * `nomads_cookie_notice` and only hides the notice.
  *
  * The visitor's choice is one cookie, `nomads_consent` = granted | denied,
  * on .nomadsmarketing.co, so the landing page and the quiz share it.
@@ -27,6 +32,10 @@
 export const CONSENT_COOKIE = 'nomads_consent';
 export const CONSENT_MAX_AGE_DAYS = 180;
 export const REGION_KEY = 'nomads_consent_region'; // sessionStorage: 'ask' | 'none'
+// Everyone outside the consent countries sees a simple notice with one "OK"
+// (trackers already run for them). "OK" is remembered here — a separate
+// cookie, so it can never count as an EU/UK/CH choice.
+export const NOTICE_COOKIE = 'nomads_cookie_notice';
 const SITE_DOMAIN = 'nomadsmarketing.co';
 const GEO_ENDPOINT = '/api/geo';
 const GEO_TIMEOUT_MS = 1500;
@@ -55,9 +64,23 @@ export function timeZoneNeedsConsent(timeZone) {
 }
 
 /** The Set-Cookie / document.cookie string for a choice. */
-export function consentCookieString(choice, { hostname, protocol }) {
+export function consentCookieString(choice, loc) {
+  return siteCookieString(CONSENT_COOKIE, choice === 'granted' ? 'granted' : 'denied', loc);
+}
+
+/** The cookie string for "OK" on the notice (non-EU visitors). */
+export function noticeCookieString(loc) {
+  return siteCookieString(NOTICE_COOKIE, 'ok', loc);
+}
+
+/** True when this browser already pressed "OK" on the notice. */
+export function readNotice(cookieText) {
+  return /(?:^|;\s*)nomads_cookie_notice=ok(?:;|$)/.test(String(cookieText || ''));
+}
+
+function siteCookieString(name, value, { hostname, protocol }) {
   const parts = [
-    `${CONSENT_COOKIE}=${choice === 'granted' ? 'granted' : 'denied'}`,
+    `${name}=${value}`,
     'path=/',
     `max-age=${CONSENT_MAX_AGE_DAYS * 24 * 60 * 60}`,
     'SameSite=Lax',
@@ -128,6 +151,7 @@ export async function lookupRegionDetailed({
 let state = 'pending';
 let needsBanner = false; // true while the banner should be on screen
 let consentRegion = false; // true for EU/EEA/UK/CH visitors (shows "Cookie settings")
+let needsNotice = false; // true while the simple "OK" notice should show (everyone else)
 let queue = []; // work waiting for a yes (events fired before the choice)
 const listeners = new Set();
 let hooks = { load: () => {}, revoke: () => {} };
@@ -138,7 +162,7 @@ function emit() {
 
 /** Snapshot for the banner UI. */
 export function getConsentSnapshot() {
-  return { state, needsBanner, consentRegion };
+  return { state, needsBanner, consentRegion, needsNotice };
 }
 
 export function subscribeConsent(fn) {
@@ -212,13 +236,24 @@ export function setConsent(choice) {
   deny();
 }
 
+/** "OK" on the simple notice (visitors outside the consent countries). */
+export function acknowledgeNotice() {
+  if (typeof document !== 'undefined') {
+    safe(() => {
+      document.cookie = noticeCookieString(window.location);
+    });
+  }
+  needsNotice = false;
+  emit();
+}
+
 /** "Cookie settings" link: show the banner again. */
 export function openConsentSettings() {
   needsBanner = true;
   emit();
 }
 
-/** Deletes the first-party cookies GA4, Clarity and LinkedIn set on our domain. */
+/** Deletes the first-party cookies GA4, Clarity, LinkedIn and RB2B set on our domain. */
 export function clearTrackingCookies(doc = typeof document !== 'undefined' ? document : null) {
   if (!doc) return;
   const names = safe(() => doc.cookie.split(';').map((c) => c.split('=')[0].trim()), []);
@@ -226,7 +261,7 @@ export function clearTrackingCookies(doc = typeof document !== 'undefined' ? doc
   const domains = ['', host, '.' + host];
   if (host === SITE_DOMAIN || host.endsWith('.' + SITE_DOMAIN)) domains.push('.' + SITE_DOMAIN);
   for (const name of names) {
-    if (!/^(_ga|_gid|_gat|_clck|_clsk|li_|lms_|_gcl)/.test(name)) continue;
+    if (!TRACKER_KEY.test(name)) continue;
     for (const d of domains) {
       safe(() => {
         doc.cookie = `${name}=; path=/; max-age=0${d ? '; domain=' + d : ''}`;
@@ -234,6 +269,10 @@ export function clearTrackingCookies(doc = typeof document !== 'undefined' ? doc
     }
   }
 }
+
+// Cookie / storage names the trackers write themselves:
+// GA4 _ga* _gid _gat, Google Ads _gcl*, Clarity _cl*, LinkedIn li_* lms_*, RB2B *reb2b*.
+const TRACKER_KEY = /^(_ga|_gid|_gat|_gcl|_cl|li_|lms_)|reb2b/i;
 
 // Our own attribution / dashboard storage (UTMs, popup source, dashboard
 // session id) plus the trackers' own keys — removed when a yes is withdrawn.
@@ -248,9 +287,9 @@ export function clearTrackingStorage(win = typeof window !== 'undefined' ? windo
     const store = safe(() => win[area]);
     if (!store) continue;
     keys.forEach((k) => safe(() => store.removeItem(k)));
-    // the trackers' own browser storage (LinkedIn li_*, Clarity _cl*)
+    // the trackers' own browser storage (LinkedIn, Clarity, RB2B …)
     const own = safe(() => Object.keys(store), []) || [];
-    own.filter((k) => /^(li_|_cl)/.test(k)).forEach((k) => safe(() => store.removeItem(k)));
+    own.filter((k) => TRACKER_KEY.test(k)).forEach((k) => safe(() => store.removeItem(k)));
   }
 }
 
@@ -291,7 +330,10 @@ export function startConsent({ load, revoke = () => {}, lookup = lookupRegionDet
 
 function apply(ask, choice) {
   consentRegion = ask;
-  if (!ask) return grant();
+  if (!ask) {
+    needsNotice = !readNotice(safe(() => document.cookie, ''));
+    return grant();
+  }
   if (choice === 'granted') return grant();
   if (choice === 'denied') return deny();
   needsBanner = true;
@@ -303,6 +345,7 @@ export function _resetConsentForTests() {
   state = 'pending';
   needsBanner = false;
   consentRegion = false;
+  needsNotice = false;
   queue = [];
   listeners.clear();
   hooks = { load: () => {}, revoke: () => {} };
